@@ -5103,6 +5103,14 @@ final class Relay {
         return
       }
       guard localKeys.isEmpty,localButtons.isEmpty,localFlags.isEmpty else{_ = control("cancel",token:token);forceLocal();return}
+      // postReceiverInput refuses the first replayed event while any key or button is
+      // down here, and that failure stops the whole connection. A stale down state (for
+      // example after a peripheral drops mid-press) then turned every crossing into a
+      // disconnect. Decline the crossing instead so the pointer stays on the source.
+      if desktopPhysicalInputsForTests?() ?? physicalInputsHeld() {
+        status("Handoff declined: a key or button is held on this Mac")
+        _ = control("cancel",token:token);forceLocal();return
+      }
       if multiDisplayDesktopCompatible {
         guard let desktop=currentRoutingDesktop(),desktop.revision==desktopHandoffRevision,desktopPortal != nil else{_ = control("cancel",token:token);forceLocal();return}
       }

@@ -713,7 +713,7 @@ private func runLocalTCPOutboundCancellation(sides: LocalTCPSides) throws {
 }
 
 private func runLocalTCPNegotiatedDenial(sides: LocalTCPSides) throws {
-    enum Denial: String, CaseIterable { case permissionAtBegin, permissionAtCommit, focus, beginRevision, commitToken }
+    enum Denial: String, CaseIterable { case permissionAtBegin, permissionAtCommit, heldInputAtCommit, focus, beginRevision, commitToken }
     for scenario in Denial.allCases {
         let f = try LocalTCPFixture(sides: sides, enrollment: false, mode: .negotiated)
         defer { try? f.finish() }
@@ -722,6 +722,8 @@ private func runLocalTCPNegotiatedDenial(sides: LocalTCPSides) throws {
         case .permissionAtBegin: f.input.permission = false
         case .permissionAtCommit:
             f.sender.localTCPOutgoingFrameForTests = { wire in if wire.kind == "commit" { f.input.permission = false }; return wire }
+        case .heldInputAtCommit:
+            f.sender.localTCPOutgoingFrameForTests = { wire in if wire.kind == "commit" { f.receiver.desktopPhysicalInputsForTests = { true } }; return wire }
         case .focus: f.receiver.prepareReceiverInputTarget = { needed, completion in completion(needed() && false) }
         case .beginRevision:
             f.sender.localTCPOutgoingFrameForTests = { wire in var w=wire; if w.kind == "begin" { w.desktopMapRevision = map.revision + 1 }; return w }
@@ -735,6 +737,9 @@ private func runLocalTCPNegotiatedDenial(sides: LocalTCPSides) throws {
         } else {
             try localTCPPump(until: { f.processed > 0 && f.sender.localTCPPhaseForTests == "local" }, "negotiated denial returns local")
             try localTCPRequire(f.receiver.localTCPPhaseForTests == "local", "receiver ownership local after denial")
+        }
+        if scenario == .heldInputAtCommit {
+            try localTCPRequire(f.receiver.hasSession && f.sender.hasSession, "held receiver input declines the crossing without stopping the connection")
         }
         try localTCPRequire(!f.sender.desktopFocusRemoteForTests && f.input.warps.isEmpty && f.input.plans.isEmpty && f.input.cg.isEmpty, "failed negotiation never posts or warps")
         try f.finish()
