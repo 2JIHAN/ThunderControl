@@ -394,12 +394,44 @@ func allowed(_ t: UInt32, _ experimental: Bool) -> Bool {
   standard.contains(t) // Native DockSwipe uses its own bounded channel, not raw replay.
 }
 let positionalMouseTypes: Set<UInt32> = [1, 2, 3, 4, 5, 6, 7, 25, 26, 27]
-func physicalInputsHeld() -> Bool {
-  (0...255).contains { CGEventSource.keyState(.hidSystemState, key: CGKeyCode($0)) }
-    || (0...31).contains { number in
-      guard let button = CGMouseButton(rawValue: UInt32(number)) else { return false }
+struct HeldInputs: Equatable {
+  var keys: [CGKeyCode] = []
+  var buttons: [UInt32] = []
+  var isEmpty: Bool { keys.isEmpty && buttons.isEmpty }
+}
+func heldPhysicalInputs() -> HeldInputs {
+  HeldInputs(
+    keys: (0...255).map { CGKeyCode($0) }.filter { CGEventSource.keyState(.hidSystemState, key: $0) },
+    buttons: (0...31).map { UInt32($0) }.filter { number in
+      guard let button = CGMouseButton(rawValue: number) else { return false }
       return CGEventSource.buttonState(.hidSystemState, button: button)
-    }
+    })
+}
+func physicalInputsHeld() -> Bool { !heldPhysicalInputs().isEmpty }
+// macOS keeps a key or button "down" in the HID system state until it sees the matching
+// up. If that up is lost (a peripheral or another app posting input drops mid-press),
+// every crossing is declined until someone presses the key on this Mac again. A crossing
+// request proves the user is driving the other Mac, so the same held set surviving
+// repeated declines for `delay` seconds is treated as stuck and released once.
+struct StaleHeldInputTracker {
+  var delay: Double = 2
+  private var candidate: HeldInputs?
+  private var since: Double = 0
+  mutating func shouldRelease(_ held: HeldInputs, now: Double) -> Bool {
+    guard !held.isEmpty else { candidate = nil; return false }
+    guard candidate == held else { candidate = held; since = now; return false }
+    guard now - since >= delay else { return false }
+    candidate = nil
+    return true
+  }
+}
+func verifyStaleHeldInputTrackerForTests() -> Bool {
+  var t = StaleHeldInputTracker()
+  let a = HeldInputs(keys: [90]), b = HeldInputs(buttons: [0])
+  return !t.shouldRelease(a, now: 0) && !t.shouldRelease(a, now: 1.9) && t.shouldRelease(a, now: 2.0)
+    && !t.shouldRelease(a, now: 2.1)  // released once; a new observation window starts
+    && !t.shouldRelease(b, now: 5) && !t.shouldRelease(a, now: 8) && !t.shouldRelease(a, now: 9)
+    && !t.shouldRelease(HeldInputs(), now: 11) && !t.shouldRelease(a, now: 12) && t.shouldRelease(a, now: 14)
 }
 func validMouseCoordinates(_ w: Wire) -> Bool {
   if w.desktopMapRevision != nil || w.desktopGlobalX != nil || w.desktopGlobalY != nil {
@@ -1421,6 +1453,8 @@ final class Relay {
   var desktopClockForTests:(()->Double)?
   var desktopEnqueueForTests:((Wire)->Bool)?
   var desktopPhysicalInputsForTests:(()->Bool)?
+  var desktopHeldInputsForTests:(()->HeldInputs)?
+  private var staleHeldInput=StaleHeldInputTracker()
   var desktopInputPermissionForTests:(()->Bool)?
   var desktopInputPostForTests:((CGEvent)->Void)?
   var authenticatedFrameQueuedForTests:((Wire)->Void)?
@@ -3431,6 +3465,28 @@ final class Relay {
     }
     return result
   }
+  // Posts only ups, through the same cleanup path as releaseInputs, so it can end a stuck
+  // press but never start one. The next crossing re-checks the real held state.
+  private func releaseStaleHeldInputs(_ held:HeldInputs) {
+    let point=CGEvent(source:nil)?.location ?? .zero
+    var released=HeldInputs()
+    for code in held.keys {
+      guard let event=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:false) else{continue}
+      if modifierDescriptors[code] != nil {event.type = .flagsChanged}
+      event.flags=[]
+      if postReceiverInput(event,modifierCodes:[],cleanup:true,canPost:{self.receiverCleanupAllowed}) == .posted {released.keys.append(code)}
+    }
+    for button in held.buttons {
+      let type:CGEventType=button == 0 ? .leftMouseUp:button == 1 ? .rightMouseUp:.otherMouseUp
+      guard let event=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:CGMouseButton(rawValue:button) ?? .left) else{continue}
+      event.flags=[]
+      if postReceiverInput(event,modifierCodes:[],cleanup:true,canPost:{self.receiverCleanupAllowed}) == .posted {released.buttons.append(button)}
+    }
+    // Same tail as releaseInputs: restore Caps Lock/global flags, then drop the HID port.
+    if handoff.phase == .local && keys.isEmpty && modifiers.isEmpty && buttons.isEmpty,
+      hidInputPoster.restoreModifiers(preserving:receiverModifierFlags(receiverPhysicalModifiers),canPost:{self.receiverCleanupAllowed}) == .posted {hidInputPoster.close()}
+    status("Released stuck input on this Mac keys=\(released.keys) buttons=\(released.buttons). Try crossing again.")
+  }
   func releaseInputs() {
     clearDesktopReturnPressure();handoff.returnPressure=nil
     guard receiverCleanupAllowed else {
@@ -5108,8 +5164,11 @@ final class Relay {
       // example after a peripheral drops mid-press) then turned every crossing into a
       // disconnect. Decline the crossing instead so the pointer stays on the source.
       if desktopPhysicalInputsForTests?() ?? physicalInputsHeld() {
-        status("Handoff declined: a key or button is held on this Mac")
-        _ = control("cancel",token:token);forceLocal();return
+        let held=desktopHeldInputsForTests?() ?? heldPhysicalInputs()
+        status("Handoff declined: a key or button is held on this Mac keys=\(held.keys) buttons=\(held.buttons)")
+        _ = control("cancel",token:token);forceLocal()
+        if staleHeldInput.shouldRelease(held,now:ProcessInfo.processInfo.systemUptime) {releaseStaleHeldInputs(held)}
+        return
       }
       if multiDisplayDesktopCompatible {
         guard let desktop=currentRoutingDesktop(),desktop.revision==desktopHandoffRevision,desktopPortal != nil else{_ = control("cancel",token:token);forceLocal();return}
@@ -7039,7 +7098,7 @@ struct ThunderControlMain {
       check(runDisplayRuntimePresentationTests()==0)
       check(runDisplayRuntimeViewerModeTests()==0)
       #endif
-      do { try tests();check(runLocalizationTests()==0);check(runConcurrentDisplayTests()==0);check(runReceiverDesktopRelayTests()==0);check(runReceiverDesktopTests()==0);check(runSavedDesktopPlacementTests()==0);check(runReceiverDesktopUITests()==0);check(runDesktopMapTransitionTests()==0);check(runDesktopHandoffRoutingTests() + runBoundaryReadinessTests()==0);check(runDesktopEntryPolicyTests()==0);check(runDisplayHeartbeatTests()==0);check(runDisplayTrustTests()==0);check(runDisplayRemoteInputTests()==0);check(runDisplayTransportTests()==0);check(runDisplayCadenceTests()==0);check(runDisplayFramePacingTests()==0);check(runDisplayVideoFormatTests()==0);check(runSavedSharingStateTests()==0);check(runAutomaticSharingResumeTests()==0);check(runSharingLifecycleIntegrationTests()==0);check(runRetainedDisplayReconnectTests()==0);check(runDisplayRetentionTests()==0);check(runDisplayPreferenceTests()==0);check(runUpdateReleaseTests()==0);check(runSavedVirtualDisplayPlacementTests()==0);check(runVirtualDisplayPlacementSessionTests()==0);check(runPhysicalDisplayMirroringTests()==0);check(runDisplayVideoDecoderTests()==0);check(runDisplayDecodeWorkerTests()==0);check(runScrollReplayTests()==0);check(runDiscoveryRecoveryPolicyTests()==0);check(runNativeGestureTests()==0);check((runDockTransferStateTests()+runDesktopSystemGestureTests())==0);check(runTransitionMotionTests()==0);check(Relay.verifyDesktopReplayForTests());check(runGestureTraceTests()==0);check(runCursorVisibilityTests()==0);check(runConnectedLayoutTests()==0);check(runCursorModeProtocolTests()==0);ReceiverCursorFocusTests.run();check(runAutomaticConnectionPolicyTests()==0);check(runBridgeLinkRecoveryTests()==0);check(runCableReconnectPolicyTests()==0);check(runReceiverFocusRetryTests()==0);check(runReturnWarpResumeTests()==0);check(runDiagnosticStoreTests()==0);check(runDevelopmentDiagnosticsTests()==0);check(runDevelopmentFrameTraceTests()==0);check(runDisplayDiagnosticLinesTests()==0);check(runTrustedPairingTests()==0);check(runConnectionNotificationTests()==0);check(runSingleConnectionNotificationTests()==0);check(runAppAppearancePreferencesTests()==0);check(runSourcePreferencesConnectionTests()==0);check(runAppWindowPresentationPolicyTests()==0);check(runConnectedWindowVisibilityTests()==0);check(runSavedScreenLayoutTests()==0);check(Relay.verifyDeviceLayoutPersistenceForTests());check(runSessionAutoResumeTests()==0);check(runSessionSuspensionOriginTests()==0);check(Relay.verifySessionSuspensionOriginsForTests());check(runAutomaticReconnectBackoffTests()==0);check(runBridgeRecoverySchedulingTests()==0);check(runLockedTransportPolicyTests()==0);check(runAuthenticatedRouteHintTests()==0);check(runFastReconnectPolicyTests()==0);check(Relay.verifyLockedTransportInputBarrierForTests());check(!Relay().receiverWantsCursorHidden);ScreenArrangementDragTests.run();check(Relay.verifyReceiverRecoveryBlocksStartForTests());check(Relay.verifyReceiverInputCleanupBlocksLifecycleForTests());check(Relay.verifyReceiverPhysicalInputCancelsActivationForTests());check(Relay.verifyReceiverLocalInputClassificationForTests());try dockProtocolTests();try appGesturePacketTests();print("PASS gesture memory classification and system stream ordering; no posting") } catch {
+      do { try tests();check(runLocalizationTests()==0);check(runConcurrentDisplayTests()==0);check(runReceiverDesktopRelayTests()==0);check(runReceiverDesktopTests()==0);check(runSavedDesktopPlacementTests()==0);check(runReceiverDesktopUITests()==0);check(runDesktopMapTransitionTests()==0);check(runDesktopHandoffRoutingTests() + runBoundaryReadinessTests()==0);check(runDesktopEntryPolicyTests()==0);check(runDisplayHeartbeatTests()==0);check(runDisplayTrustTests()==0);check(runDisplayRemoteInputTests()==0);check(runDisplayTransportTests()==0);check(runDisplayCadenceTests()==0);check(runDisplayFramePacingTests()==0);check(runDisplayVideoFormatTests()==0);check(runSavedSharingStateTests()==0);check(runAutomaticSharingResumeTests()==0);check(runSharingLifecycleIntegrationTests()==0);check(runRetainedDisplayReconnectTests()==0);check(runDisplayRetentionTests()==0);check(runDisplayPreferenceTests()==0);check(runUpdateReleaseTests()==0);check(runSavedVirtualDisplayPlacementTests()==0);check(runVirtualDisplayPlacementSessionTests()==0);check(runPhysicalDisplayMirroringTests()==0);check(runDisplayVideoDecoderTests()==0);check(runDisplayDecodeWorkerTests()==0);check(runScrollReplayTests()==0);check(runDiscoveryRecoveryPolicyTests()==0);check(runNativeGestureTests()==0);check((runDockTransferStateTests()+runDesktopSystemGestureTests())==0);check(runTransitionMotionTests()==0);check(Relay.verifyDesktopReplayForTests());check(runGestureTraceTests()==0);check(runCursorVisibilityTests()==0);check(runConnectedLayoutTests()==0);check(runCursorModeProtocolTests()==0);ReceiverCursorFocusTests.run();check(runAutomaticConnectionPolicyTests()==0);check(runBridgeLinkRecoveryTests()==0);check(runCableReconnectPolicyTests()==0);check(runReceiverFocusRetryTests()==0);check(runReturnWarpResumeTests()==0);check(runDiagnosticStoreTests()==0);check(runDevelopmentDiagnosticsTests()==0);check(runDevelopmentFrameTraceTests()==0);check(runDisplayDiagnosticLinesTests()==0);check(runTrustedPairingTests()==0);check(runConnectionNotificationTests()==0);check(runSingleConnectionNotificationTests()==0);check(runAppAppearancePreferencesTests()==0);check(runSourcePreferencesConnectionTests()==0);check(runAppWindowPresentationPolicyTests()==0);check(runConnectedWindowVisibilityTests()==0);check(runSavedScreenLayoutTests()==0);check(Relay.verifyDeviceLayoutPersistenceForTests());check(runSessionAutoResumeTests()==0);check(runSessionSuspensionOriginTests()==0);check(Relay.verifySessionSuspensionOriginsForTests());check(runAutomaticReconnectBackoffTests()==0);check(runBridgeRecoverySchedulingTests()==0);check(runLockedTransportPolicyTests()==0);check(runAuthenticatedRouteHintTests()==0);check(runFastReconnectPolicyTests()==0);check(Relay.verifyLockedTransportInputBarrierForTests());check(!Relay().receiverWantsCursorHidden);ScreenArrangementDragTests.run();check(Relay.verifyReceiverRecoveryBlocksStartForTests());check(Relay.verifyReceiverInputCleanupBlocksLifecycleForTests());check(Relay.verifyReceiverPhysicalInputCancelsActivationForTests());check(Relay.verifyReceiverLocalInputClassificationForTests());check(verifyStaleHeldInputTrackerForTests());try dockProtocolTests();try appGesturePacketTests();print("PASS gesture memory classification and system stream ordering; no posting") } catch {
         fputs("FAIL \(error)\n", stderr)
         exit(1)
       }
