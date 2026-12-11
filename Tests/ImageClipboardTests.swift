@@ -372,6 +372,37 @@ private final class ClipboardIPCBlocker: @unchecked Sendable {
         check(callbacksOnMain, "safety send and status callbacks remain main")
         controller.stop(); spin(); board.releaseGlobally()
     }
+    do {
+        let ps = NSPasteboard(name: .init("ThunderControl.PipelineSrc.\(UUID().uuidString)"))
+        let pr = NSPasteboard(name: .init("ThunderControl.PipelineDst.\(UUID().uuidString)"))
+        defer { ps.releaseGlobally(); pr.releaseGlobally() }
+        let cs = ImageClipboardController(pasteboard: ps, enabled: true)
+        let cr = ImageClipboardController(pasteboard: pr, enabled: true)
+        var qs: [ImageClipboardPacket] = [], qr: [ImageClipboardPacket] = []
+        var logsS: [String] = [], logsR: [String] = []
+        cs.isSafe = { true }; cr.isSafe = { true }
+        cs.send = { qs.append($0); return true }
+        cr.send = { qr.append($0); return true }
+        cs.onLog = { logsS.append($0) }; cr.onLog = { logsR.append($0) }
+        cs.start(); cr.start()
+        for _ in 0..<5 {
+            let ss = qs; qs.removeAll(); ss.forEach { cr.receive($0) }
+            let rr = qr; qr.removeAll(); rr.forEach { cs.receive($0) }
+            spin(0.01)
+        }
+        copy(large, ps); cs.poll()
+        for _ in 0..<100 { if qs.filter({ $0.op == .chunk }).count >= 2 { break }; spin(0.005) }
+        let initialChunks = qs.filter { $0.op == .chunk }
+        check(initialChunks.count >= 2 && initialChunks.count <= 8, "pipelining sends multiple chunks before first ACK")
+        for _ in 0..<40 {
+            let ss = qs; qs.removeAll(); ss.forEach { cr.receive(cs.sendGate.packetForTransmission($0)) }
+            let rr = qr; qr.removeAll(); rr.forEach { cs.receive(cr.sendGate.packetForTransmission($0)) }
+            spin(0.005)
+        }
+        check(pr.data(forType: .png) == large, "pipelined transfer delivers exact PNG")
+        check(logsS.contains { $0.hasPrefix("Clipboard sent ") } && logsR.contains { $0.hasPrefix("Clipboard received ") }, "clipboard timing logs recorded")
+        cs.stop(); cr.stop(); spin()
+    }
     print("ImageClipboardTests: \(failures) failures")
     return failures
 }

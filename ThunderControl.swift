@@ -1234,6 +1234,7 @@ final class Relay {
     }
     clipboard.onStatus={[weak self] text in self?.imageClipboardStatusChanged?(text)}
     clipboard.onTextStatus={[weak self] text in self?.textClipboardStatusChanged?(text)}
+    clipboard.onLog={connectionLog($0)}
     if !textClipboardCompatible {textClipboardStatusChanged?(textClipboardEnabled ? "Text clipboard: waiting for both Macs to update and enable text sharing.":"Text clipboard sharing is off.")}
     imageClipboardController=clipboard
     clipboard.start()

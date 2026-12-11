@@ -113,6 +113,7 @@ private final class ImageClipboardWorker: @unchecked Sendable {
     var send: ((Kind, ImageClipboardPacket) -> Bool)?
     var isSafe: () -> Bool { { self.currentSafe && self.isCurrent } }
     var onStatus: ((Kind, String) -> Void)?
+    var onLog: ((String) -> Void)?
     let sendGate: ImageClipboardSendGate
     nonisolated static let receivedImageType = NSPasteboard.PasteboardType("local.thundercontrol.received-image")
     nonisolated private static func blocked(_ types: [NSPasteboard.PasteboardType]) -> Bool {
@@ -145,11 +146,15 @@ private final class ImageClipboardWorker: @unchecked Sendable {
     private var generation = 0
     private var converting = false
     private var ack: (id: String, kind: Kind)?
+    private static let maxInFlightChunks = 8
     private struct Outgoing {
-        var id: String; var kind: Kind; var data: Data; var offset = 0; var pending = 0; var touched = Date()
+        var id: String; var kind: Kind; var data: Data; var ackedOffset = 0; var sentOffset = 0
+        var inFlightOffsets: [Int] = []; var chunks = 0; var readMs = 0.0
+        var startedAt = Date(); var touched = Date()
     }
     private struct Incoming {
-        var id: String; var kind: Kind; var total: Int; var count: Int; var data = Data(); var touched = Date()
+        var id: String; var kind: Kind; var total: Int; var count: Int; var data = Data()
+        var startedAt = Date(); var touched = Date()
     }
     private var outgoing: Outgoing?
     private var incoming: Incoming?
@@ -255,11 +260,19 @@ private final class ImageClipboardWorker: @unchecked Sendable {
         }
         let now = Date()
         if let outgoing, now.timeIntervalSince(outgoing.touched) >= 10 {
+            let elapsedMs = now.timeIntervalSince(outgoing.startedAt) * 1000
+            onLog?(String(format: "Clipboard send timeout kind=%@ bytes=%d acked=%d sent=%d elapsedMs=%.1f",
+                            outgoing.kind == .png ? "png" : "text", outgoing.data.count, outgoing.ackedOffset, outgoing.sentOffset, elapsedMs))
             cancel(outgoing.id, outgoing.kind); self.outgoing = nil; updateGate()
             status(outgoing.kind, "Image clipboard timed out", "Text clipboard timed out")
         }
-        if let incoming, now.timeIntervalSince(incoming.touched) >= 10 { cancel(incoming.id, incoming.kind); self.incoming = nil; ack = nil; updateGate() }
-        if outgoing?.pending == 0 { sendNext() }
+        if let incoming, now.timeIntervalSince(incoming.touched) >= 10 {
+            let elapsedMs = now.timeIntervalSince(incoming.startedAt) * 1000
+            onLog?(String(format: "Clipboard receive timeout kind=%@ bytes=%d/%d elapsedMs=%.1f",
+                            incoming.kind == .png ? "png" : "text", incoming.data.count, incoming.total, elapsedMs))
+            cancel(incoming.id, incoming.kind); self.incoming = nil; ack = nil; updateGate()
+        }
+        if let outgoing, outgoing.inFlightOffsets.count < Self.maxInFlightChunks, outgoing.sentOffset < outgoing.data.count { sendNext() }
         guard !converting, outgoing == nil, count != snapshotCount else { return }
         guard let types = board.types, !Self.blocked(types) else { snapshotCount = count; return }
         // Exactly one representation is ever requested: an allowed image wins without text fallback.
@@ -275,6 +288,7 @@ private final class ImageClipboardWorker: @unchecked Sendable {
         let token = generation, readEpoch = epoch, readPeer = peerEpoch!
         let boardName = board.name.rawValue, gate = sendGate
         converting = true
+        let readStartedAt = Date()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer { Self.conversionPermit.signal() }
             let result: Data? = autoreleasepool {
@@ -294,13 +308,14 @@ private final class ImageClipboardWorker: @unchecked Sendable {
                 if kind == .textUTF8 { return Self.validText(data) ? data : nil }
                 return Self.canonicalPNG(png: type == .png ? data : nil, tiff: type == .tiff ? data : nil)
             }
+            let readMs = Date().timeIntervalSince(readStartedAt) * 1000
             self?.queue.async { [weak self] in
                 guard let self else { return }
                 self.converting = false
                 self.reconcile()
                 guard self.active.contains(kind), self.isSafe(), self.generation == token,
                       self.board.changeCount == count, let result else { return }
-                self.outgoing = Outgoing(id: UUID().uuidString, kind: kind, data: result)
+                self.outgoing = Outgoing(id: UUID().uuidString, kind: kind, data: result, readMs: readMs)
                 self.updateGate(); self.sendNext()
             }
         }
@@ -308,15 +323,30 @@ private final class ImageClipboardWorker: @unchecked Sendable {
     private var snapshotCount: Int? // Last snapshot attempted, including unsupported clipboard contents.
     private func sendNext() {
         reconcile()
-        guard var transfer = outgoing, active.contains(transfer.kind), isSafe(), transfer.pending == 0, let peerEpoch else { return }
+        guard var transfer = outgoing, active.contains(transfer.kind), isSafe(), let peerEpoch else { return }
         guard board.changeCount == seenCount else { poll(); return }
-        let end = min(transfer.offset + 32768, transfer.data.count)
-        let packet = ImageClipboardPacket(op: .chunk, epoch: epoch, peerEpoch: peerEpoch, id: transfer.id,
-                                         offset: transfer.offset, totalBytes: transfer.data.count,
-                                         bytes: transfer.data.subdata(in: transfer.offset..<end))
-        transfer.pending = end; outgoing = transfer; updateGate()
-        if emit(transfer.kind, packet) { outgoing?.touched = Date() }
-        else { outgoing?.pending = 0; updateGate(); status(transfer.kind, "Image clipboard unavailable", "Text clipboard unavailable") }
+        while transfer.inFlightOffsets.count < Self.maxInFlightChunks && transfer.sentOffset < transfer.data.count {
+            let start = transfer.sentOffset
+            let end = min(start + 32768, transfer.data.count)
+            let packet = ImageClipboardPacket(op: .chunk, epoch: epoch, peerEpoch: peerEpoch, id: transfer.id,
+                                             offset: start, totalBytes: transfer.data.count,
+                                             bytes: transfer.data.subdata(in: start..<end))
+            transfer.sentOffset = end
+            transfer.inFlightOffsets.append(end)
+            transfer.chunks += 1
+            outgoing = transfer; updateGate()
+            if emit(transfer.kind, packet) {
+                transfer.touched = Date()
+                outgoing?.touched = transfer.touched
+            } else {
+                transfer.sentOffset = start
+                transfer.inFlightOffsets.removeLast()
+                transfer.chunks -= 1
+                outgoing = transfer; updateGate()
+                status(transfer.kind, "Image clipboard unavailable", "Text clipboard unavailable")
+                break
+            }
+        }
     }
     func receive(_ packet: ImageClipboardPacket, kind: Kind) {
         guard running else { return }
@@ -347,14 +377,19 @@ private final class ImageClipboardWorker: @unchecked Sendable {
             if incoming?.id == id, incoming?.kind == kind { incoming = nil; ack = nil }
             updateGate()
         case .ack:
-            guard var transfer = outgoing, transfer.id == id, transfer.kind == kind, transfer.pending != 0,
-                  packet.offset == transfer.pending else { return }
-            transfer.offset = transfer.pending; transfer.pending = 0; transfer.touched = Date()
-            if transfer.offset == transfer.data.count {
+            guard var transfer = outgoing, transfer.id == id, transfer.kind == kind,
+                  let expected = transfer.inFlightOffsets.first, packet.offset == expected else { return }
+            transfer.inFlightOffsets.removeFirst()
+            transfer.ackedOffset = expected
+            transfer.touched = Date()
+            if transfer.ackedOffset == transfer.data.count {
+                let transferMs = transfer.touched.timeIntervalSince(transfer.startedAt) * 1000
+                onLog?(String(format: "Clipboard sent kind=%@ bytes=%d chunks=%d readMs=%.1f transferMs=%.1f",
+                                kind == .png ? "png" : "text", transfer.data.count, transfer.chunks, transfer.readMs, transferMs))
                 outgoing = nil; updateGate(); status(kind, "Image clipboard sent", "Text clipboard sent")
             } else {
                 outgoing = transfer
-                queue.async { [weak self] in self?.sendNext() }
+                sendNext()
             }
         case .chunk:
             guard let offset = packet.offset, let total = packet.totalBytes, let bytes = packet.bytes else { return }
@@ -372,6 +407,7 @@ private final class ImageClipboardWorker: @unchecked Sendable {
             transfer.data.append(bytes); transfer.touched = Date(); incoming = transfer
             if transfer.data.count == total {
                 // UTF-8 is validated only on the full payload; chunks may split a code point.
+                let writeStartedAt = Date()
                 let valid = kind == .png ? Self.validImage(transfer.data, pngOnly: true) : Self.validText(transfer.data)
                 guard valid, active.contains(kind), isSafe(), board.changeCount == transfer.count else {
                     cancel(id, kind); incoming = nil; ack = nil; updateGate(); return
@@ -386,6 +422,11 @@ private final class ImageClipboardWorker: @unchecked Sendable {
                 guard board.writeObjects([item]) else {
                     incoming = nil; ack = nil; updateGate(); cancel(id, kind); return
                 }
+                let now = Date()
+                onLog?(String(format: "Clipboard received kind=%@ bytes=%d transferMs=%.1f writeMs=%.1f",
+                                kind == .png ? "png" : "text", total,
+                                now.timeIntervalSince(transfer.startedAt) * 1000,
+                                now.timeIntervalSince(writeStartedAt) * 1000))
                 seenCount = board.changeCount; snapshotCount = seenCount
                 if let outgoing { cancel(outgoing.id, outgoing.kind) }
                 outgoing = nil; incoming = nil; generation += 1
@@ -400,8 +441,9 @@ private final class ImageClipboardWorker: @unchecked Sendable {
     }
     func sendFailed(_ packet: ImageClipboardPacket, kind: Kind, revision: Int) {
         guard isCurrent, self.revision == revision else { return }
-        if packet.op == .chunk, outgoing?.id == packet.id, outgoing?.kind == kind {
-            outgoing?.pending = 0; updateGate(); status(kind, "Image clipboard unavailable", "Text clipboard unavailable")
+        if packet.op == .chunk, var transfer = outgoing, transfer.id == packet.id, transfer.kind == kind {
+            transfer.sentOffset = transfer.ackedOffset; transfer.inFlightOffsets.removeAll()
+            outgoing = transfer; updateGate(); status(kind, "Image clipboard unavailable", "Text clipboard unavailable")
         } else if packet.op == .ack, ack?.kind == kind {
             incoming = nil; ack = nil; updateGate()
         }
@@ -443,6 +485,7 @@ private final class ImageClipboardWorker: @unchecked Sendable {
     var isSafe: () -> Bool = { false }
     var onStatus: ((String) -> Void)?
     var onTextStatus: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
     let sendGate = ImageClipboardSendGate()
     static let receivedImageType = ImageClipboardWorker.receivedImageType
     private let queue = DispatchQueue(label: "ThunderControl.ImageClipboard", qos: .utility)
@@ -489,6 +532,9 @@ private final class ImageClipboardWorker: @unchecked Sendable {
                 (kind == .png ? self.onStatus : self.onTextStatus)?(status)
             }
         }
+        worker.onLog = { [weak self] message in
+            DispatchQueue.main.async { [weak self] in self?.onLog?(message) }
+        }
     }
     private func transmit(_ kind: ClipboardTransferKind, _ packet: ImageClipboardPacket) -> Bool {
         switch kind {
@@ -512,7 +558,7 @@ private final class ImageClipboardWorker: @unchecked Sendable {
         guard !running else { return }
         running = true; authorizationRevision = sendGate.currentRevision
         submit { $0.start() }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.poll() }
         }
     }
