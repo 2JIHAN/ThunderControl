@@ -2013,6 +2013,23 @@ final class Relay {
     onReturnBoundaryFeedback?(.released(crossed:false))
   }
   private var desktopReturnPressure:DesktopReturnPressure?
+  private var lastDesktopReturnDiagAt:Double=0
+  private var lastDesktopEventPointRejectLogAt:Double=0
+  private func desktopReturnHeldReasons(_ eventFlags:CGEventFlags)->[String] {
+    var reasons:[String]=[]
+    if !receiverSystemKeys.pressed.isEmpty {reasons.append("sysKeys=\(receiverSystemKeys.pressed.sorted())")}
+    if !keys.isEmpty {reasons.append("keys=\(keys.sorted())")}
+    if !buttons.isEmpty {reasons.append("buttons=\(buttons.sorted())")}
+    if !modifiers.isEmpty {reasons.append("modifiers=\(modifiers.sorted())")}
+    if !localKeys.isEmpty {reasons.append("localKeys=\(localKeys.sorted())")}
+    if !localButtons.isEmpty {reasons.append("localButtons=\(localButtons.sorted())")}
+    if !localFlags.isEmpty {reasons.append("localFlags=\(localFlags.rawValue)")}
+    let masked=eventFlags.intersection(heldModifierMask)
+    if !masked.isEmpty {reasons.append("eventFlags=\(masked.rawValue)")}
+    if dockReceiver.active {reasons.append("dock=true")}
+    if receiverAppGesture.active {reasons.append("appGesture=true")}
+    return reasons
+  }
   private var desktopHandoffRevision:UInt64? {didSet {if oldValue != desktopHandoffRevision {clearDesktopReturnPressure()}}}
   private var desktopEntryPolicy=DesktopEntryPolicy()
   // Receiver side: previous global pointer used by portal.isReverseCrossing
@@ -5354,18 +5371,33 @@ final class Relay {
     if multiDisplayDesktopCompatible {
       // Drop before modifier reconciliation or any other OS event posting.
       guard let desktop=eventDesktop,let revision=desktopHandoffRevision,
-        let previous=desktopReceiverPreviousPointer,let portal=desktopPortal,
-        let p=DesktopHandoffRouting.eventPoint(w,desktop:desktop,revision:revision,previous:previous,
-          delta:CGVector(dx:e.getDoubleValueField(.mouseEventDeltaX),dy:e.getDoubleValueField(.mouseEventDeltaY)),moving:[5,6,7,27].contains(t)),
-        ![UInt32(29),30].contains(t) else{return}
+        let previous=desktopReceiverPreviousPointer,let portal=desktopPortal else{return}
+      if [UInt32(29),30].contains(t) {return}
+      let delta=CGVector(dx:e.getDoubleValueField(.mouseEventDeltaX),dy:e.getDoubleValueField(.mouseEventDeltaY))
+      guard let p=DesktopHandoffRouting.eventPoint(w,desktop:desktop,revision:revision,previous:previous,
+        delta:delta,moving:[5,6,7,27].contains(t)) else {
+        let now=ProcessInfo.processInfo.systemUptime
+        if now-lastDesktopEventPointRejectLogAt >= 2.0 {
+          lastDesktopEventPointRejectLogAt=now
+          connectionLog("Desktop eventPoint rejected raw=\(t) rev=\(desktop.revision)/\(revision) wireRev=\(w.desktopMapRevision ?? 0) prev=\(previous) wire=(\(w.desktopGlobalX ?? .nan),\(w.desktopGlobalY ?? .nan))")
+        }
+        return
+      }
       desktopDestination=p
       if handoff.phase == .targetActive,t==5 {
+        let heldReasons=desktopReturnHeldReasons(e.flags)
         desktopReverse=DesktopHandoffRouting.reverse(desktop:desktop,sourceRect:portal.sourceRect,previous:previous,
-          delta:CGVector(dx:e.getDoubleValueField(.mouseEventDeltaX),dy:e.getDoubleValueField(.mouseEventDeltaY)),
-          held:!receiverSystemKeys.pressed.isEmpty || !keys.isEmpty || !buttons.isEmpty || !modifiers.isEmpty || !localKeys.isEmpty || !localButtons.isEmpty || !localFlags.isEmpty || !e.flags.intersection(heldModifierMask).isEmpty || dockReceiver.active || receiverAppGesture.active)
+          delta:delta,held:!heldReasons.isEmpty)
+        if desktopReverse == nil,!heldReasons.isEmpty,
+          DesktopHandoffRouting.reverse(desktop:desktop,sourceRect:portal.sourceRect,previous:previous,delta:delta,held:false) != nil {
+          let now=ProcessInfo.processInfo.systemUptime
+          if now-lastDesktopReturnDiagAt >= 1.0 {
+            lastDesktopReturnDiagAt=now
+            connectionLog("Return boundary blocked (desktop): \(heldReasons.joined(separator: " ")) prev=\(previous)")
+          }
+        }
         if let back=desktopReverse {
-          desktopOutwardDistance=DesktopHandoffRouting.outwardDistance(portal:back.0,previous:previous,
-            delta:CGVector(dx:e.getDoubleValueField(.mouseEventDeltaX),dy:e.getDoubleValueField(.mouseEventDeltaY)))
+          desktopOutwardDistance=DesktopHandoffRouting.outwardDistance(portal:back.0,previous:previous,delta:delta)
         }
       }
     }
@@ -5473,7 +5505,13 @@ final class Relay {
       } else {pressureKey=nil}
       let hadPressure=desktopReturnPressure != nil
       let crossed=DesktopReturnPressure.advance(&desktopReturnPressure,key:pressureKey,now:now,distance:desktopOutwardDistance)
-      if crossed {onReturnBoundaryFeedback?(.released(crossed:true))}
+      if !hadPressure,let pressure=desktopReturnPressure,case .desktop(let portal)=pressure.key.boundary {
+        connectionLog("Return boundary pushing (desktop): side=\(portal.sourceSide.rawValue) targetID=\(portal.displayID) prev=\(desktopReceiverPreviousPointer.map{String(describing:$0)} ?? "none")")
+      }
+      if crossed {
+        connectionLog("Return boundary crossed (desktop); request queued")
+        onReturnBoundaryFeedback?(.released(crossed:true))
+      }
       else if let pressure=desktopReturnPressure,case .desktop(let portal)=pressure.key.boundary,let point=desktopDestination {
         onReturnBoundaryFeedback?(.pushing(portal:portal,point:point,distance:pressure.outwardDistance))
       } else if hadPressure {onReturnBoundaryFeedback?(.released(crossed:false))}

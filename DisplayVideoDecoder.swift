@@ -1103,7 +1103,11 @@ struct DisplayViewerStartup {
         connectionLog("Viewer fullscreen reason=\(reason) phase=\(startup.phase) active=\(NSApp.isActive) key=\(window.isKeyWindow) visible=\(window.isVisible) fullscreen=\(window.styleMask.contains(.fullScreen))")
     }
     func show() {
-        if let viewerWindow { viewerWindow.makeKeyAndOrderFront(nil); return }
+        if let viewerWindow {
+            viewerWindow.makeKeyAndOrderFront(nil)
+            if startup.phase == .waitingForWindow { scheduleFullScreenStartup() }
+            return
+        }
         guard format.valid else { return }
         closing = false
         windowEpoch &+= 1
@@ -1132,6 +1136,7 @@ struct DisplayViewerStartup {
         var frame = window.frame
         frame.origin = CGPoint(x: available.midX - frame.width / 2, y: available.midY - frame.height / 2)
         window.setFrame(frame, display: false); window.makeKeyAndOrderFront(nil)
+        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         if startsFullScreen {
             startupDiagnostic("waiting-window",window)
@@ -1812,7 +1817,11 @@ struct DisplayViewerStartup {
     }
     func showConnectionWarning() {
         guard !closing, let surface else { return }
-        if startup.useWindowedFallback() { startupTimer?.invalidate(); startupTimer = nil }
+        if startup.phase == .waitingForWindow {
+            startupTimer?.invalidate(); startupTimer = nil
+        } else if startup.useWindowedFallback() {
+            startupTimer?.invalidate(); startupTimer = nil
+        }
         if !connectionInterrupted { clear(preservingDisplayedImage: true) }
         connectionInterrupted = true; waitingForConnectionFrame = false
         onFocusLost?()
@@ -1829,6 +1838,7 @@ struct DisplayViewerStartup {
         guard !closing else { return }
         clear(preservingDisplayedImage: true)
         connectionInterrupted = false; waitingForConnectionFrame = true
+        if startup.phase == .waitingForWindow { scheduleFullScreenStartup() }
     }
     private func connectionFramePresented() {
         guard waitingForConnectionFrame else { return }

@@ -26,6 +26,7 @@ import AppKit
   // Never change activation policy while this app owns remote inputs/cursor recovery.
   func flushDockVisibilityIfSafe() {
     guard !isAutomationTest,!applicationIsQuitting,let visible=pendingDockVisibility,
+      visible || !displayMode.hasOpenViewer,
       !relay.isTransferring,!relay.isReceivingActiveInput,!relay.hasLocalInputsForAppearance,!relay.forward,!relay.hasUnresolvedLocalRecovery else{return}
     let wanted:NSApplication.ActivationPolicy=visible ? .regular:.accessory
     guard NSApp.activationPolicy() != wanted else {pendingDockVisibility=nil;return}
