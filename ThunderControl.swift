@@ -1300,9 +1300,9 @@ final class Relay {
       guard (0..<32).contains(n),let b=CGMouseButton(rawValue:UInt32(n)) else{return true}
       return CGEventSource.buttonState(.hidSystemState,button:b) || CGEventSource.buttonState(.combinedSessionState,button:b)
     }, flags:()->CGEventFlags = { CGEventSource.flagsState(.hidSystemState).union(CGEventSource.flagsState(.combinedSessionState)) }) {
-    guard sender,auto,!forward,handoff.phase == .local,authenticated,
-      !localKeys.isEmpty || !localButtons.isEmpty || !localFlags.isEmpty,
-      ownership.owned.isEmpty,boundaryBlockedReason == .inputHeld else{return}
+    let shouldReconcile = !sender || (auto && !forward && handoff.phase == .local && ownership.owned.isEmpty && boundaryBlockedReason == .inputHeld)
+    guard authenticated,shouldReconcile,
+      !localKeys.isEmpty || !localButtons.isEmpty || !localFlags.isEmpty else{return}
     for k in localKeys where k < 128 && !keyDown(k) {localKeys.remove(k)}
     for b in localButtons where !buttonDown(b) {localButtons.remove(b)}
     if !localFlags.isEmpty {localFlags.formIntersection(flags())}
@@ -3156,6 +3156,9 @@ final class Relay {
     motion(CGPoint(x:399,y:100),CGVector(dx:1,dy:0))
     guard began==1 else{return false}
     let receiver=Relay();receiver.connection=OwnedSocket(-1);receiver.key=SymmetricKey(size:.bits256)
+    receiver.sender=false;receiver.localFlags=[.maskSecondaryFn]
+    receiver.reconcileReleasedLocalInputs(keyDown:{_ in false},buttonDown:{_ in false},flags:{[]})
+    guard receiver.localFlags.isEmpty else{return false}
     return receiver.boundaryBlockedReason == .receiverInputDisabled
   }
   static func verifyDesktopReturnPressureForTests()->Bool {
