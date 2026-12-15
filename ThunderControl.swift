@@ -3686,7 +3686,7 @@ final class Relay {
       func show(display:CGDirectDisplayID)->CGError{.success}
       func warp(to point:CGPoint)->CGError{.success}
     }
-    func exercise(_ type:CGEventType,code:CGKeyCode=0,flags:CGEventFlags=[],ownPID:Bool=false,ownMarker:Bool=false,pending:Bool=false,cancels:Bool)->Bool {
+    func exercise(_ type:CGEventType,code:CGKeyCode=0,flags:CGEventFlags=[],ownPID:Bool=false,sourcePID:Int64=0,ownMarker:Bool=false,pending:Bool=false,cancels:Bool)->Bool {
       var plans=[HIDInputPlan](),frames=[Wire]()
       let api=RelayInputAPI(native:HIDInputAPI(permissionCheck:{true},open:{(0,42)},post:{_,plan in plans.append(plan);return 0},close:{_ in},readFlags:{[]}),postCG:{_,_ in preconditionFailure("No OS posting in receiver local-input regression")},warp:{_ in .success})
       let r=Relay(cursorResources:CursorRecoveryController(api:Cursor()),receiverCursor:CursorVisibilityController(api:Cursor()),inputAPI:api)
@@ -3702,18 +3702,19 @@ final class Relay {
       r.keys=[42];r.modifiers=[55,56];r.buttons=[0]
       event.type=type;event.flags=flags
       if [1,2,3,4,25,26].contains(type.rawValue) {event.setIntegerValueField(.mouseEventButtonNumber,value:0)}
-      event.setIntegerValueField(.eventSourceUnixProcessID,value:ownPID ? Int64(getpid()):0)
+      event.setIntegerValueField(.eventSourceUnixProcessID,value:ownPID ? Int64(getpid()):sourcePID)
       event.setIntegerValueField(.eventSourceUserData,value:ownMarker ? marker:0)
-      _ = r.handle(type,event)
+      // Receiver never swallows local events; takeover or not, the event is delivered.
+      let swallowed=r.handle(type,event)
       let cancel=frames.filter{$0.kind == "cancel" && $0.token == token}
       let ok:Bool
       if cancels {
-        ok = !r.inject && r.handoff.phase == .local && cancel.count==1 && r.receiverCursorLocalOverride && r.keys.isEmpty && r.modifiers.isEmpty && r.buttons.isEmpty && !r.receiverCleanupPending && plans.count>1 && plans.last?.flags==UInt32(flags.rawValue)
+        ok = !swallowed && !r.inject && r.handoff.phase == .local && (pending ? !cancel.isEmpty && r.receiverActivationPendingToken==nil : cancel.count==1) && r.receiverCursorLocalOverride && r.keys.isEmpty && r.modifiers.isEmpty && r.buttons.isEmpty && !r.receiverCleanupPending && plans.count>1 && plans.last?.flags==UInt32(flags.rawValue)
       } else {
-        ok = r.inject && r.handoff.phase == .targetActive && r.handoff.token==token && cancel.isEmpty && !r.receiverCursorLocalOverride && r.keys==[42] && r.modifiers==[55,56] && r.buttons==[0] && plans.count==1 && r.receiverActivationPendingToken==(pending ? token:nil)
+        ok = !swallowed && r.inject && r.handoff.phase == .targetActive && r.handoff.token==token && cancel.isEmpty && !r.receiverCursorLocalOverride && r.keys==[42] && r.modifiers==[55,56] && r.buttons==[0] && r.receiverPhysicalModifiers.isEmpty && plans.count==1 && r.receiverActivationPendingToken==(pending ? token:nil)
       }
       r.releaseInputs()
-      if !ok {print("FAIL receiver local-input type=\(type.rawValue) code=\(code) flags=\(flags.rawValue) ownPID=\(ownPID) ownMarker=\(ownMarker) cancels=\(cancels)")}
+      if !ok {print("FAIL receiver local-input type=\(type.rawValue) code=\(code) flags=\(flags.rawValue) ownPID=\(ownPID) sourcePID=\(sourcePID) ownMarker=\(ownMarker) pending=\(pending) cancels=\(cancels) swallowed=\(swallowed) physicalModifiers=\(r.receiverPhysicalModifiers)")}
       return ok
     }
     var ok=true
@@ -3733,7 +3734,17 @@ final class Relay {
     }
     ok=exercise(.flagsChanged,code:55,ownPID:true,cancels:false) && ok
     ok=exercise(.flagsChanged,code:55,ownMarker:true,cancels:false) && ok
-    print("\(ok ? "PASS":"FAIL") actual Relay.handle receiver system flags, physical modifiers including Caps/Fn, key/button takeover and own-event filtering; record-only APIs")
+    // Another app's posted input (nonzero foreign PID) keeps remote ownership, pending activation and cursor state.
+    let externalPID=Int64(getpid())+1
+    for pending in [false,true] {
+      for type in [CGEventType.keyDown,.keyUp,.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp,.mouseMoved] {
+        ok=exercise(type,code:1,sourcePID:externalPID,pending:pending,cancels:false) && ok
+      }
+      ok=exercise(.flagsChanged,code:55,flags:[.maskCommand],sourcePID:externalPID,pending:pending,cancels:false) && ok
+      ok=exercise(.flagsChanged,code:57,flags:.maskAlphaShift,sourcePID:externalPID,pending:pending,cancels:false) && ok
+      ok=exercise(.keyDown,code:1,pending:pending,cancels:true) && ok
+    }
+    print("\(ok ? "PASS":"FAIL") actual Relay.handle receiver system flags, physical modifiers including Caps/Fn, key/button takeover, own-event and foreign-PID synthetic filtering; record-only APIs")
     return ok
   }
   static func verifyReceiverNativeOpenSessionForTests()->Bool {
