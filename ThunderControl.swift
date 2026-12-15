@@ -4536,10 +4536,13 @@ final class Relay {
       e.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid())
     else { return false }
     let code=CGKeyCode(truncatingIfNeeded:e.getIntegerValueField(.keyboardEventKeycode))
+    // Hardware events reach the tap with source PID 0; CGEventPost/NSEvent posts carry the poster's PID.
+    // Another app's synthetic input is delivered untouched but never revokes remote ownership.
+    let sourcePID=e.getIntegerValueField(.eventSourceUnixProcessID)
     // System UI flag synchronization has no modifier key and must not revoke remote ownership.
-    let isLocalInput = type != .flagsChanged || code == 57 || modifierDescriptors[code] != nil
+    let isLocalInput = sourcePID == 0 && (type != .flagsChanged || code == 57 || modifierDescriptors[code] != nil)
     if !sender {
-      if type == .flagsChanged,let down=modifierDown(code,flags:e.flags) {
+      if sourcePID == 0,type == .flagsChanged,let down=modifierDown(code,flags:e.flags) {
         if down {receiverPhysicalModifiers.insert(code)} else {receiverPhysicalModifiers.remove(code)}
       }
       if type == .flagsChanged,code == 57 {hidInputPoster.preserveLocalCaps(e.flags)}
@@ -4552,6 +4555,7 @@ final class Relay {
         e.flags=filteredModifierFlags(e.flags,orphanCodes:modifiers.subtracting(receiverPhysicalModifiers),ambiguous:[])
         if let token=handoff.token {_ = control("cancel",token:token)}
         inject=false;_ = handoff.reset();releaseInputs()
+        connectionLog("Receiver local takeover type=\(type.rawValue) code=\(code) button=\(button) flags=\(e.flags.rawValue) sourcePID=\(sourcePID) sourceState=\(e.getIntegerValueField(.eventSourceStateID))")
         status("Receiver local input ended remote input. Enable input explicitly to resume.")
       }
     }
