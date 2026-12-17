@@ -1160,7 +1160,74 @@ func acceptsToken(_ handoff: EdgeHandoff, _ token: String) -> Bool {
 }
 func returnTimeoutMustCancel(_ phase: EdgeHandoff.Phase) -> Bool { phase == .returning }
 
+// Capture is inferred, never requested. A hidden pointer alone can mean typing or idle video.
+func relativePointerAnchor(cursorVisible: Bool, window: CGRect?, pointer: CGPoint) -> CGPoint? {
+  guard !cursorVisible, let window, window.width > 0, window.height > 0,
+        window.contains(pointer), abs(pointer.x-window.midX) <= 4,
+        abs(pointer.y-window.midY) <= 4 else {return nil}
+  return CGPoint(x:window.midX,y:window.midY)
+}
+
+struct RelativeMotionProbe {
+  private var firstMove:TimeInterval?
+  private var anchor:CGPoint?
+  private(set) var confirmed=false
+
+  mutating func route(_ point:CGPoint?, moved:Bool, now:TimeInterval) -> CGPoint? {
+    if point != anchor {self=Self();anchor=point}
+    guard let point else {return nil}
+    if confirmed {return point}
+    // A keyboard-hidden cursor comes back on the first motion. Give the
+    // foreground event loop a frame before accepting a persistent capture.
+    guard moved else {return nil}
+    if let start=firstMove,now-start >= 0.02 {confirmed=true}
+    if firstMove == nil {firstMove=now}
+    return point
+  }
+}
+
+private struct RelativePointerDetector {
+  // The visibility query is not exposed by the current Swift SDK. Fall back to
+  // ordinary mouse replay when the OS has no compatible symbol.
+  private static let visible = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGCursorIsVisible").map {
+    unsafeBitCast($0, to: (@convention(c) () -> UInt32).self)
+  }
+  private var pid:pid_t = 0
+  private var window:CGRect?
+  private var refreshAt:TimeInterval = 0
+  private var probe=RelativeMotionProbe()
+  var confirmed:Bool {probe.confirmed}
+
+  mutating func route(moved:Bool) -> CGPoint? {
+    let previous=pid
+    let anchor=point()
+    if pid != previous {probe=RelativeMotionProbe()}
+    return probe.route(anchor,moved:moved,now:ProcessInfo.processInfo.systemUptime)
+  }
+
+  private mutating func point() -> CGPoint? {
+    guard let visible=Self.visible, visible()==0,
+          let app=NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular else {pid=0;return nil}
+    let now=ProcessInfo.processInfo.systemUptime
+    if pid != app.processIdentifier || now >= refreshAt {
+      pid=app.processIdentifier;refreshAt=now+0.5
+      let list=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]]
+      let bounds=list?.first { $0[kCGWindowOwnerPID as String] as? Int32 == pid && $0[kCGWindowLayer as String] as? Int == 0 }?[kCGWindowBounds as String] as? [String:Any]
+      window=bounds.flatMap { CGRect(dictionaryRepresentation:$0 as CFDictionary) }
+    }
+    guard let frame=window, let pointer=CGEvent(source:nil)?.location else {return nil}
+    if let center=relativePointerAnchor(cursorVisible:false,window:frame,pointer:pointer) {return center}
+    // WindowServer includes the title bar; some apps center within the content view.
+    let title=frame.height-NSWindow.contentRect(forFrameRect:frame,styleMask:.titled).height
+    let content=CGRect(x:frame.minX,y:frame.minY+title,width:frame.width,height:frame.height-title)
+    return relativePointerAnchor(cursorVisible:false,window:content,pointer:pointer)
+  }
+}
+
 final class Relay {
+  private var captureDetector=RelativePointerDetector()
+  private var testCapturePoint:CGPoint?
+  private var relativeMouseActive=false
   let gestureTrace=GestureTrace(persistSystemLog:false,recordingInitially:true,continuous:true,sink:{line in
     guard !CommandLine.arguments.contains("--self-test"),!CommandLine.arguments.contains("--pairing-integration-test"),!CommandLine.arguments.contains("--ui-smoke-test"),!CommandLine.arguments.contains("--ui-ownership-test"),!CommandLine.arguments.contains("--local-tcp-relay-integration-test") else{return}
     DiagnosticStore.shared.recordGesture(line)
@@ -3190,6 +3257,17 @@ final class Relay {
       r.receive(Wire(kind:"event",session:r.session,sequence:1,raw:5,data:bytes as Data,token:token,desktopMapRevision:7,desktopGlobalX:next.x,desktopGlobalY:next.y))
       return reads==beforeReads+1 && posts==beforePosts+1
     }
+    // The wire stays at the edge even when the actual events are centered.
+    r.testCapturePoint=CGPoint(x:100,y:100)
+    var capturedMoves=0
+    r.desktopInputPostForTests={ event in
+      posts+=1
+      if event.location == r.testCapturePoint && event.getDoubleValueField(.mouseEventDeltaX) == -12 {capturedMoves+=1}
+    }
+    for _ in 0..<6 {now+=0.1;guard move(-12),r.desktopReturnPressure==nil else{return false}}
+    guard capturedMoves==6,frames.isEmpty,r.desktopReceiverPreviousPointer==CGPoint(x:0,y:100) else{return false}
+    r.testCapturePoint=nil;posts=0;reads=0
+    r.desktopInputPostForTests={_ in posts+=1}
     guard move(-10000),posts==1,frames.isEmpty,r.handoff.phase == .targetActive else{return false}
     now+=0.1;guard move(-1) else{return false}
     let feedbackBeforePing=feedback.count
@@ -5384,6 +5462,17 @@ final class Relay {
         return
       }
     }
+    var capture:CGPoint?
+    if handoff.phase == .targetActive, !receiverCursor.isHidden, positionalMouseTypes.contains(t) {
+      let moved=[5,6,7,27].contains(t) && (e.getDoubleValueField(.mouseEventDeltaX) != 0 || e.getDoubleValueField(.mouseEventDeltaY) != 0)
+      capture=desktopInputPostForTests == nil ? captureDetector.route(moved:moved) : testCapturePoint
+      if let p=capture, let desktop=eventDesktop, !desktop.contains(p) {capture=nil}
+      let active=capture != nil && captureDetector.confirmed
+      if relativeMouseActive != active {
+        relativeMouseActive=active
+        connectionLog("Relative mouse: \(relativeMouseActive ? "on" : "off")")
+      }
+    }
     var desktopDestination:CGPoint?=nil
     var desktopReverse:(DesktopPortal,CGPoint)?=nil
     var desktopOutwardDistance=0.0
@@ -5403,7 +5492,7 @@ final class Relay {
         return
       }
       desktopDestination=p
-      if handoff.phase == .targetActive,t==5 {
+      if capture == nil, handoff.phase == .targetActive,t==5 {
         let heldReasons=desktopReturnHeldReasons(e.flags)
         desktopReverse=DesktopHandoffRouting.reverse(desktop:desktop,sourceRect:portal.sourceRect,previous:previous,
           delta:delta,held:!heldReasons.isEmpty)
@@ -5494,7 +5583,17 @@ final class Relay {
     if t == 11,!keys.contains(inputCode) {return}
     if t == 12,modifierDescriptors[inputCode] != nil,modifierDown(inputCode,flags:e.flags) == false,!modifiers.contains(inputCode) {return}
     if [UInt32(2),4,26].contains(t),!buttons.contains(UInt32(e.getIntegerValueField(.mouseEventButtonNumber))) {return}
-    let result=postReceiverInput(e,modifierCodes:nextModifiers,canPost:canPostInput)
+    // Keep the verified wire position in sync with the sender. Only the local
+    // event is pinned; absolute HID replay otherwise loses motion at an edge.
+    let result:HIDInputResult
+    if let center=capture {
+      e.location=center
+      if [5,6,7,27].contains(t) {
+        guard canPostInput() else{return}
+        if let post=desktopInputPostForTests {post(e)} else {postCGEvent(e,.cgSessionEventTap)}
+        result = .posted
+      } else {result=postReceiverInput(e,modifierCodes:nextModifiers,canPost:canPostInput)}
+    } else {result=postReceiverInput(e,modifierCodes:nextModifiers,canPost:canPostInput)}
     if result == .posted,let token=handoff.token,firstPostedBoundaryToken != token {
       firstPostedBoundaryToken=token;boundaryStage("receiver_apply_first_event_post",token:token)
     }
@@ -5541,7 +5640,7 @@ final class Relay {
       }
       return
     }
-    if handoff.phase == .targetActive, t == 5 {
+    if capture == nil, handoff.phase == .targetActive, t == 5 {
       let b = topology?.bounds ?? CGDisplayBounds(CGMainDisplayID())
       let action = handoff.motion(
         x: e.location.x - b.minX, y: e.location.y - b.minY,

@@ -19,6 +19,32 @@ import CryptoKit
 
     check(Relay.verifyReceiverSingleMapReadForTests(),"actual receiver single-map input path")
 
+    do {
+        let window = CGRect(x: -1600, y: -900, width: 1200, height: 800)
+        let center = CGPoint(x: -1000, y: -500)
+        var probe=RelativeMotionProbe()
+        check(probe.route(center,moved:false,now:0)==nil,"click alone cannot start capture")
+        check(probe.route(center,moved:true,now:1)==center && !probe.confirmed,"first movement probes only")
+        check(probe.route(nil,moved:true,now:1.03)==nil && !probe.confirmed,"typing cursor reappears")
+        _=probe.route(center,moved:true,now:2)
+        _=probe.route(center,moved:true,now:2.001)
+        check(!probe.confirmed,"queued moves do not confirm capture")
+        check(probe.route(center,moved:true,now:2.04)==center && probe.confirmed,"persistent capture confirmed")
+        check(probe.route(nil,moved:false,now:2.05)==nil && !probe.confirmed,"release clears confirmation")
+        func capture(cursorVisible: Bool = false,
+                     frame: CGRect? = window, pointer: CGPoint = center) -> CGPoint? {
+            relativePointerAnchor(cursorVisible: cursorVisible,
+                             window: frame, pointer: pointer)
+        }
+        check(capture() == center, "game capture uses global coordinates on a negative-origin display")
+        check(capture(pointer: CGPoint(x: -996, y: -500)) == center, "4px offset snaps to the window center")
+        check(capture(pointer: CGPoint(x: -1005, y: -500)) == nil, "horizontal drift releases capture")
+        check(capture(pointer: CGPoint(x: -1000, y: -495)) == nil, "vertical drift releases capture")
+        check(capture(cursorVisible: true) == nil, "showing the game cursor releases capture")
+        check(capture(frame: nil) == nil, "missing game window releases capture")
+        check(capture(frame: .zero, pointer: .zero) == nil, "empty window cannot capture even at its center")
+    }
+
     // Simple pair identity utility.
     let localID=UUID().uuidString,peerID=UUID().uuidString
     guard let pair=LayoutDevicePair(localID:localID,peerID:peerID) else{failures+=1;return failures}
