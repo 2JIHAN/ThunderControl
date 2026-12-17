@@ -1186,6 +1186,12 @@ struct RelativeMotionProbe {
   }
 }
 
+// Full-screen Spaces can expose a separate title strip before the content window.
+func relativeContentWindow(_ frames:[CGRect], displays:[CGRect]) -> (frame:CGRect,full:Bool)? {
+  guard let frame=frames.first(where: { $0.width > 64 && $0.height > 64 }) else {return nil}
+  return (frame,displays.contains(frame))
+}
+
 private struct RelativePointerDetector {
   // The visibility query is not exposed by the current Swift SDK. Fall back to
   // ordinary mouse replay when the OS has no compatible symbol.
@@ -1193,7 +1199,7 @@ private struct RelativePointerDetector {
     unsafeBitCast($0, to: (@convention(c) () -> UInt32).self)
   }
   private var pid:pid_t = 0
-  private var window:CGRect?
+  private var window:(frame:CGRect,full:Bool)?
   private var refreshAt:TimeInterval = 0
   private var probe=RelativeMotionProbe()
   var confirmed:Bool {probe.confirmed}
@@ -1212,10 +1218,20 @@ private struct RelativePointerDetector {
     if pid != app.processIdentifier || now >= refreshAt {
       pid=app.processIdentifier;refreshAt=now+0.5
       let list=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]]
-      let bounds=list?.first { $0[kCGWindowOwnerPID as String] as? Int32 == pid && $0[kCGWindowLayer as String] as? Int == 0 }?[kCGWindowBounds as String] as? [String:Any]
-      window=bounds.flatMap { CGRect(dictionaryRepresentation:$0 as CFDictionary) }
+      let frames=(list ?? []).compactMap { info -> CGRect? in
+        guard info[kCGWindowOwnerPID as String] as? Int32 == pid,
+              info[kCGWindowLayer as String] as? Int == 0,
+              let bounds=info[kCGWindowBounds as String] as? [String:Any] else {return nil}
+        return CGRect(dictionaryRepresentation:bounds as CFDictionary)
+      }
+      window=relativeContentWindow(frames,displays:NSScreen.screens.map(\.frame).map { rect in
+        CGRect(x:rect.minX,y:CGDisplayBounds(CGMainDisplayID()).height-rect.maxY,width:rect.width,height:rect.height)
+      })
     }
-    guard let frame=window, let pointer=CGEvent(source:nil)?.location else {return nil}
+    guard let (frame,full)=window else {return nil}
+    // Absolute HID replay can already have displaced a captured cursor to another display.
+    if full {return CGPoint(x:frame.midX,y:frame.midY)}
+    guard let pointer=CGEvent(source:nil)?.location else {return nil}
     if let center=relativePointerAnchor(cursorVisible:false,window:frame,pointer:pointer) {return center}
     // WindowServer includes the title bar; some apps center within the content view.
     let title=frame.height-NSWindow.contentRect(forFrameRect:frame,styleMask:.titled).height
@@ -5463,7 +5479,8 @@ final class Relay {
       }
     }
     var capture:CGPoint?
-    if handoff.phase == .targetActive, !receiverCursor.isHidden, positionalMouseTypes.contains(t) {
+    if handoff.phase == .targetActive, !receiverCursor.isHidden, positionalMouseTypes.contains(t),
+       desktopInputPostForTests != nil || !CommandLine.arguments.contains("--self-test") {
       let moved=[5,6,7,27].contains(t) && (e.getDoubleValueField(.mouseEventDeltaX) != 0 || e.getDoubleValueField(.mouseEventDeltaY) != 0)
       capture=desktopInputPostForTests == nil ? captureDetector.route(moved:moved) : testCapturePoint
       if let p=capture, let desktop=eventDesktop, !desktop.contains(p) {capture=nil}

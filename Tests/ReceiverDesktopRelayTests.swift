@@ -22,6 +22,12 @@ import CryptoKit
     do {
         let window = CGRect(x: -1600, y: -900, width: 1200, height: 800)
         let center = CGPoint(x: -1000, y: -500)
+        let display=CGRect(x:-1512,y:245,width:1512,height:950)
+        let strip=CGRect(x:-1512,y:213,width:1512,height:32)
+        let content=relativeContentWindow([strip,display],displays:[display])
+        check(content?.frame==display && content?.full==true,"full-screen title strip is not content")
+        check(relativeContentWindow([strip],displays:[display])==nil,"no capture from title strip alone")
+        check(relativeContentWindow([window],displays:[display])?.full==false,"windowed apps still require centering")
         var probe=RelativeMotionProbe()
         check(probe.route(center,moved:false,now:0)==nil,"click alone cannot start capture")
         check(probe.route(center,moved:true,now:1)==center && !probe.confirmed,"first movement probes only")
